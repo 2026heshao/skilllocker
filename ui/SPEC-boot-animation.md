@@ -156,7 +156,7 @@ z-index：overlay `60`，在 `.grips`(90) 与 `win-controls`(100) 之下；配�
 |---|---|
 | R < 4420ms（常态） | R 时刻起把剩余时间轴提速：`timescale = clamp(剩余ms / 1200, 1, 4)` → 剩余部分约 1.2s 走完，总时长 ≈ `max(R + 1.2s, 1.8s)`（实测 R≈0.8s → 全程约 2.0–2.4s，不比 v0.2.0 慢多少） |
 | R ≥ 4420ms（慢机/大库） | 时间轴走完后停在「载入分类与元数据」94% 等待；R 到达后 600ms 内完成 就绪 → reveal |
-| R > 8s（桥卡死） | 分两种情况。**桌面壳里桥还没落地**（`boot()` 已把 `SKB.ready` 交给 `BootFX.awaitBridge`）：不 reveal，停在「载入分类与元数据」94%，相位改「等待桌面端」、逐秒报「正在连接桌面端… 已等待 N 秒」；等待态自带 26s 绝对兜底（首轮注入窗口 20s + 余量），兜底到点或桥判死后交回原逻辑。**其余情况**（桥已接上、只是 bootstrap 慢）：仍按原硬上限强制走就绪 + reveal，overlay 永不卡死。实测（不注入 pywebview）：t≈10s 与 t≈17s 采样均为 `#boot` 未 hidden、`#app-window` 仍带 `booting`、rows=0；去掉等待态则同一时刻是 `hidden=True booting=False` + 「51 个技能就绪」的空壳 |
+| R > 8s（桥卡死 / 数据慢） | 分两种情况。**桌面壳里桥还没落地**（`boot()` 已把 `SKB.ready` 交给 `BootFX.awaitBridge`）：不 reveal，停在「载入分类与元数据」94%，相位改「等待桌面端」、逐秒报「正在连接桌面端… 已等待 N 秒」；等待态自带 26s 绝对兜底（首轮注入窗口 20s + 余量），兜底到点或桥判死后交回原逻辑。**桥已接上、只是 bootstrap 慢**（冷启动全量校验/补链实测 20–25s；`boot()` 在发请求前交 `BootFX.awaitData`）：同样不按 8s 硬上限 reveal 静态占位壳（index.html 写死的 51/2/7 + 空 list-body），而是停在 94%，相位改「载入技能库」、逐秒报「正在载入技能库… 已等待 N 秒」；数据落地后首屏**分帧异步渲染**（`startAndRender()`：chrome+content → inspector → 收尾，各段间 `yieldUI()` 让出主线程），渲染提交后才 `ready()` → 就绪 → reveal。`awaitData` 自带 60s 绝对兜底（超时才强制 reveal，overlay 永不卡死；bootstrap 真挂死由 bridge.js 180s 超时 → 错误页收尾） |
 | 失败/降级路径 | `bootstrap` 失败（桌面壳里）与 pywebview 注入超时：先 `BootFX.fail()` 收尾 overlay，再由 `renderBootError` 接管整页 —— 错误页是 `position:fixed` 覆盖层，不是 `bootLocal`。非桌面壳的原型才走 `bootLocal`。三条路径 overlay 都必然消失 |
 | `?noboot=1` | `BootFX.disable()`：不启动编排，HTML 静态移除 overlay（JS 置 hidden），行为与 v0.2.0 完全一致 |
 | reduce-motion | 同 disable，但允许静态层显示到 R 后 200ms 再移除（避免完全无过渡） |
@@ -166,13 +166,15 @@ z-index：overlay `60`，在 `.grips`(90) 与 `win-controls`(100) 之下；配�
 
 ```js
 BootFX.begin()          // boot() 入口处调用；读 URL/reduced-motion 决定 disable 或起时钟
+BootFX.awaitBridge(p)   // boot() 把 SKB.ready 交进来；桥没接上时停在等待态
+BootFX.awaitData()      // boot() 发出 bootstrap 前调用；桥已接上但数据未到，停在「载入技能库」等
 BootFX.data(boardsData) // hydrate() 内调用；填 N/M/F 目标与 agent marks（计数器平滑改目标）
-BootFX.ready()          // start() 返回后（boot() 的 db 分支与 bootLocal 内各一处）
+BootFX.ready()          // startAndRender() resolve 后（首屏分帧渲染提交完成；db / bootLocal 各一处）
 BootFX.fail()           // 两个 catch 分支；等价 ready()
 BootFX.disable()        // noboot / reduce-motion
 ```
 
-改动点（4 处调用 + 1 处模块）：`app.js:2883 boot()`、`app.js:2894-2898`（db 成功分支）、`app.js:2899-2903`（catch）、`app.js:2872 bootLocal()`、`app.js:24 hydrate()`。
+改动点（模块 + 调用点）：`app.js` 的 `BootFX` 模块、`boot()`、`bootLocal()`、`hydrate()`；`startAndRender()` 为首屏分帧渲染入口（`bind()` 提前到 `boot()` 入口，动画期间即可拖窗/点三键）。
 
 ---
 
@@ -224,7 +226,8 @@ BootFX.disable()        // noboot / reduce-motion
 - [ ] 首帧即见 overlay（含禁 JS 场景：静态层可见，浏览器行为不崩）
 - [ ] db 冷启动：首帧 → reveal 总时长 ∈ [1.8s, 2.6s]（bootstrap 正常时）
 - [ ] 计数器终值、agent 点亮数、就绪行数字与真实库一致（49+2 库 = 49 / 6 或 7，随 `enabled` 浮动）
-- [ ] bootstrap 人为卡死 8s：强制 reveal，期间标题栏可拖、三键可点
+- [ ] bootstrap 人为卡死 8s：停在「载入技能库」94% 等数据（不 reveal 占位壳），期间标题栏可拖、三键可点；超过 60s 兜底 reveal，bootstrap 真挂死由 180s 超时走错误页
+- [ ] 慢 bootstrap（如 10–25s）：数据到达 → 首屏分帧渲染 → 就绪 → reveal，reveal 那一刻列表/卡片已就位，无占位壳、无动画结束后整块同步渲染
 - [ ] 失败/降级路径（pywebview 超时、bootstrap 异常、data.js 未加载）overlay 必然消失
 - [ ] 深色 / 紧凑 / reduce-motion / 1200×760 / 1180×720 无溢出无裁切，0 条 console 错误
 - [ ] `?noboot=1` 下与 v0.2.0 行为逐项一致：原型回归 32 项 + selftest 52 项全绿；新增 boot 断言通过

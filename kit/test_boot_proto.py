@@ -228,6 +228,61 @@ with sync_playwright() as p:
           "mode=%s rows=%d booting=%s" % (mode5, rows5, booting5))
     check("桥正常路径 0 条 JS 错误", not errors5, "; ".join(errors5[:3]))
     page5.close()
+
+    # ---------- 6) 桥已接上、bootstrap 慢（冷启动 20–25s）----------
+    # 修复前：8s 硬上限到点就 reveal，露出 index.html 写死的静态占位壳
+    # （假 51/2/7 + 空 list-body），数据到了才整块同步渲染 → 动画结束后卡顿。
+    # 修复后：停在 94% 报「正在载入技能库… 已等待 N 秒」，数据落地且首屏分帧
+    # 渲染完成才走就绪 → reveal；reveal 那一刻列表/卡片已经就位。
+    page6 = browser.new_page(viewport={"width": 1200, "height": 760})
+    errors6 = []
+    page6.on("pageerror", lambda e: errors6.append(str(e)))
+    page6.add_init_script("""
+      (function () {
+        window.pywebview = { api: {
+          bootstrap: function () {
+            return new Promise(function (resolve) {
+              setTimeout(function () {
+                resolve({ ok: true, data: window.SKILLLOCKER_DATA, meta: {} });
+              }, 10000);
+            });
+          },
+          log_ui: function () { return Promise.resolve({ ok: true }); }
+        } };
+      })();
+    """)
+    page6.goto(URL + "?desktop=1")
+    t6 = time.time()
+    page6.wait_for_timeout(9300)   # 越过 8s 硬上限、数据（10s）还没到
+    s6 = page6.evaluate("""() => {
+      const boot = document.getElementById('boot'), win = document.getElementById('app-window');
+      const q = (s) => { const e = boot && boot.querySelector(s); return e ? (e.textContent || '').trim() : null; };
+      return {hidden: !boot || boot.hidden === true, booting: !!win && win.classList.contains('booting'),
+              phase: q('.boot-ph'), line: q('.boot-line'),
+              cards: document.querySelectorAll('.row, .file-card, .folder-card:not(.ghost)').length};
+    }""")
+    check("慢数据时停在 94% 不 reveal 占位壳",
+          not s6["hidden"] and s6["booting"] and s6["cards"] == 0
+          and s6["phase"] == "载入技能库",
+          "hidden=%s booting=%s phase=%s cards=%s" % (s6["hidden"], s6["booting"], s6["phase"], s6["cards"]))
+    check("数据等待文案报真实秒数",
+          "正在载入技能库" in (s6["line"] or "") and "已等待" in (s6["line"] or ""), s6["line"])
+    page6.wait_for_selector("#boot.done", state="attached", timeout=8000)
+    t6_done = time.time() - t6
+    d6 = page6.evaluate("""() => ({
+      cards: document.querySelectorAll('.row, .file-card, .folder-card:not(.ghost)').length,
+      cnt: (document.querySelector('.boot-cnt') || {}).textContent,
+      phase: (document.querySelector('.boot-ph') || {}).textContent,
+      rowsInBody: document.querySelectorAll('#list-body .row').length
+    })""")
+    check("reveal 时首屏已渲染（不是占位壳）",
+          d6["cards"] > 0 and d6["cnt"] == "51 / 51" and d6["phase"] == "就绪",
+          "cards=%s cnt=%s phase=%s" % (d6["cards"], d6["cnt"], d6["phase"]))
+    check("慢数据仍按 R→就绪→reveal 收尾", 10.0 <= t6_done <= 13.0, "t=%.2fs" % t6_done)
+    page6.wait_for_selector("#boot", state="hidden", timeout=4000)
+    check("慢数据 boot overlay 已收尾", page6.is_hidden("#boot"))
+    check("慢数据路径 0 条 JS 错误", not errors6, "; ".join(errors6[:3]))
+    page6.close()
     browser.close()
 
 fails = [r for r in results if not r[1]]

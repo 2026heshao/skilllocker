@@ -4622,7 +4622,10 @@
   }
 
   /* ---------------------------------------------------------- events */
+  var bound = false;
   function bind() {
+    if (bound) return;   // 启动动画一开始就绑好（不依赖数据），这里防重复注册
+    bound = true;
     bindDragAndDrop();
     bindImportDragAndDrop();
 
@@ -5109,6 +5112,9 @@
     var AGENTS_T = 2960;                   // 探测 agent 分发相位（chips/parse 到此为止）
     var CNT_FROM = 860, CNT_TO = 2960;     // 计数器 easeOutCubic 窗口
     var HARD_CAP = 8000;                   // 桥卡死硬上限：到点强制走就绪 + reveal
+    // 桥已接上、bootstrap 仍在跑（冷启动全量校验/补链实测 20–25s）时的数据等待上限：
+    // 期间停在 94% 等真实数据落地，超过这个绝对上限才兜底 reveal（overlay 永不卡死）
+    var DATA_CAP = 60000;
     var CHIP_MS = 118, CHIP_MAX = 14, PARSE_MS = 150, MARK_MS = 135;
     var REVEAL_GAP = 520;                  // 就绪 → reveal（与 4420→4940 同距）
     // chip 是纯装饰：颜色按 A→Z 序循环取（规格 §3.2 的六个分类色）
@@ -5122,6 +5128,8 @@
     // 桌面壳里「桥还没接上」的等待态：boot() 通过 awaitBridge() 交进来。
     // 有它的时候，HARD_CAP 到点不再 reveal 一个空壳，而是停在 94% 如实报等待秒数。
     var bridgeWait = null, connSecs = -1;
+    // 桥已接上、真实数据还在路上的等待态（见 awaitData）；两段等待先后发生
+    var dataWait = null, dataSecs = -1;
     var vt = 0, lastWall = 0, scale = 1, beginWall = 0, idx = 0, okVt = 0;
     var tgt = { n: 0, u: 0, m: 0, f: 0, py: '', store: '', size: '' };
     var marks = [], chips = [], parseSeq = [];
@@ -5271,6 +5279,23 @@
             return;                     // 相位/装饰/计数器都冻在当前值，只更新等待文案
           }
         }
+        // 桥已接上、bootstrap 还没回包（冷启动扫描/补链 20–25s）：此时到点 reveal 只会
+        // 露出 index.html 写死的静态占位壳（假 51/2/7 + 空列表），真实数据随后才到、
+        // 再整块同步渲染 → 动画结束后卡顿一下才突然有内容。改为停在 94% 等数据，
+        // 数据落地且首屏渲染完成（ready()）再放行；cap 只作绝对兜底。
+        if (dataWait) {
+          if (w - dataWait.t0 > dataWait.cap) {
+            dataWait = null;            // 兜底：bootstrap 长时间不返回也保证 overlay 收尾
+          } else {
+            if (dataSecs < 0) { setPhase('载入技能库'); setPct(94); }
+            var dsecs = Math.floor((w - dataWait.t0) / 1000);
+            if (dsecs !== dataSecs) {
+              dataSecs = dsecs;
+              setLine('正在载入技能库… 已等待 ' + (dsecs + 1) + ' 秒');
+            }
+            return;
+          }
+        }
         rSeen = true;
         vt = Math.max(vt, OK_T);    // 强制走就绪：下一 tick 放行 hold 相位
       }
@@ -5382,6 +5407,15 @@
       }, function () { bridgeWait = null; });
     }
 
+    /* 数据等待态：boot() 在发出 SKB.bootstrap() 之前交进来，ready()/fail() 收尾时清除。
+       把「等数据」纳入编排时钟后，慢启动不再在动画结束后才同步灌数据：数据没到就
+       停在 94% 报等待秒数，数据到了先分帧渲染完首屏、再走就绪 → reveal。 */
+    function awaitData(capMs) {
+      if (disabled || finished || rSeen) return;
+      dataWait = { t0: Date.now(), cap: capMs || DATA_CAP };
+      dataSecs = -1;
+    }
+
     function data(d) {
       if (disabled || finished || !d) return;
       var before = marksKey(marks);
@@ -5394,6 +5428,8 @@
       rSeen = true;
       bridgeWait = null;   // R 都到了，桥接等待态没有意义（等待文案也不该再挂）
       connSecs = -1;
+      dataWait = null;     // 数据已落地并渲染完成，数据等待态同步解除
+      dataSecs = -1;
       if (reduce) { revealTimer = setTimeout(reveal, 200); return; }
       if (fullSpeed) return;  // 原型不加速：R 必然早到，让 1× 时间轴走满
       // 常态（规格 §5）：剩余时间轴提速，总时长 ≈ max(R + 1.2s, 1.8s)；
@@ -5407,6 +5443,7 @@
       disabled = true;
       finished = true;
       bridgeWait = null;
+      dataWait = null;
       stop();
       if (revealTimer) { clearTimeout(revealTimer); revealTimer = 0; }
       if (el) el.hidden = true;
@@ -5417,6 +5454,7 @@
     return {
       begin: begin,
       awaitBridge: awaitBridge,
+      awaitData: awaitData,
       data: data,
       ready: ready,
       fail: ready,  // 降级路径等价就绪：overlay 同样立即收尾，绝不陪等
@@ -5430,6 +5468,21 @@
     meta = (raw && typeof raw === 'object') ? raw : {};
   }
 
+  /* 让出主线程一拍：首屏渲染分片之间用 rAF（帧后再接一个宏任务）让动画时钟与
+     浏览器绘制照常跑帧；隐藏窗口（selftest）里 rAF 可能停摆，用 32ms 定时器兜底，
+     两条路径都保证 resolve，绝不把启动挂死。 */
+  function yieldUI() {
+    return new Promise(function (resolve) {
+      var done = false;
+      function fin() { if (done) return; done = true; resolve(); }
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(function () { setTimeout(fin, 0); });
+      }
+      setTimeout(fin, 32);
+    });
+  }
+
+  // 首屏同步初始化（轻量）：看板直达参数、本地种子、首行选中、事件委托
   function start() {
     // 允许 index.html?board=unique|agents 直达某个看板（截图 / 深链接用）
     var qp = /[?&]board=(unique|shared|agents)/.exec(location.search);
@@ -5444,12 +5497,35 @@
       state.selected = rows[0].key;
     }
     bind();
-    renderAll(true);
-    document.documentElement.setAttribute('data-mode', MODE);
-    window.__SK_MODE = MODE;
-    window.__SK_READY = true;
-    // 启动留痕：skilllocker.log 里没有 boot 行 = 跑的还是旧进程/旧代码，先别怀疑拖动逻辑
-    uiLog('boot', { mode: MODE, vw: window.innerWidth, vh: window.innerHeight });
+  }
+
+  /* 启动首屏：数据落地后不在一个任务里同步做完所有 DOM 渲染（那是动画结束后
+     整块卡顿的来源），而是拆成三段分帧执行：
+       ① chrome + content（行/卡片列表，最重的一块）
+       ② 独有扫描提示 + inspector
+       ③ 收尾：data-mode / __SK_MODE / __SK_READY / boot 日志
+     resolve 时首屏已全部提交，即 R；BootFX.ready() 在 resolve 之后调用，
+     reveal 只会发生在完整首屏之后。 */
+  function startAndRender() {
+    start();
+    return yieldUI()
+      .then(function () {
+        renderChrome();
+        renderContent(true);
+        return yieldUI();
+      })
+      .then(function () {
+        renderUniquePending();
+        renderInspector();
+        return yieldUI();
+      })
+      .then(function () {
+        document.documentElement.setAttribute('data-mode', MODE);
+        window.__SK_MODE = MODE;
+        window.__SK_READY = true;
+        // 启动留痕：skilllocker.log 里没有 boot 行 = 跑的还是旧进程/旧代码，先别怀疑拖动逻辑
+        uiLog('boot', { mode: MODE, vw: window.innerWidth, vh: window.innerHeight });
+      });
   }
 
   /* 快照序号防线。后端每份整套看板都在 OPS_LOCK 内、算完之后发号
@@ -5503,8 +5579,12 @@
     MODE = 'local';
     hydrate(data);
     loadLocalMeta();
-    start();
-    BootFX.ready(); // start() 返回即 R；file:// 原型由此放行 1× 满速时间轴
+    startAndRender().then(function () {
+      BootFX.ready(); // 首屏分帧渲染完成即 R；file:// 原型由此放行 1× 满速时间轴
+    }, function (err) {
+      BootFX.fail();
+      toast('bad', '界面渲染失败', String(err && err.message || err));
+    });
   }
 
   /* 启动错误页（桌面壳已连上、后端 bootstrap 失败）：全屏覆盖，明确失败原因，
@@ -5533,6 +5613,9 @@
 
   function boot() {
     BootFX.begin(); // 编排时钟起点＝脚本执行（首帧前）；noboot / reduce-motion 在这里分叉
+    // 事件委托与标题栏拖拽 / 三键不依赖数据：进入动画第一帧就绑好（动画期间即可用），
+    // 不再等 bootstrap 回来才在 start() 里补绑
+    bind();
     if (!SKB) { bootLocal(window.SKILLLOCKER_DATA); return; }
     // 桥这条 promise 交给启动编排：桌面壳里它可能要 20 秒（重试轮 8 秒）才判死，
     // 期间动画停在 94% 报等待秒数，而不是按硬上限 reveal 出一个空壳。
@@ -5562,15 +5645,19 @@
         return;
       }
       MODE = 'db';
+      // 数据请求一发出就登记数据等待态：bootstrap 慢（冷启动 20–25s）时动画停在 94%
+      // 等数据，而不是按 8s 硬上限 reveal 出静态占位壳；数据落地后分帧渲染完首屏再 ready
+      BootFX.awaitData();
       SKB.bootstrap().then(function (res) {
         document.body.classList.add('desktop');
         hydrate(res.data);
         setMetaMap(res.meta);
-        start();
-        // 首启自动建库留痕：toast + 状态栏（META.seedNote 只在真正跑过的那次有值）。
-        // 0 收成时不弹 toast（空库引导面板里已有说明），避免“检查了但没建”的噪音。
-        if (META.seedNote && SKILLS.length) toast('ok', '中央仓库已就绪', META.seedNote);
-        BootFX.ready(); // R = bootstrap 成功且 start() 首帧渲染完成
+        return startAndRender().then(function () {
+          // 首启自动建库留痕：toast + 状态栏（META.seedNote 只在真正跑过的那次有值）。
+          // 0 收成时不弹 toast（空库引导面板里已有说明），避免“检查了但没建”的噪音。
+          if (META.seedNote && SKILLS.length) toast('ok', '中央仓库已就绪', META.seedNote);
+          BootFX.ready(); // R = bootstrap 成功且首屏分帧渲染完成
+        });
       }).catch(function (err) {
         BootFX.fail();
         if (SKB.isDesktop()) {  // 桌面壳已连上但后端报错：明确失败，绝不给演示数据
